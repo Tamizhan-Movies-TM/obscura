@@ -1407,9 +1407,11 @@ fn perform_absolute_layout_on_absolute_children(
                 // the 'direction' property of the containing block is 'rtl') or 'right' (in case 'direction' is 'ltr') and solve for that value.
                 width: {
                     let auto_margin_count = margin.left.is_none() as u8 + margin.right.is_none() as u8;
+                    // Min/max constraints re-solve the equation with the clamped
+                    // size as the computed size, so an auto size that was
+                    // clamped leaves free space for the margins too.
                     if auto_margin_count == 2
-                        && (free_space.width < 0.0 || (!uses_intrinsic_alignment(justify)
-                            && (style_size.width.is_none() || style_size.width.unwrap() >= free_space.width)))
+                        && (free_space.width < 0.0 || left.is_none() || right.is_none())
                     {
                         0.0
                     } else if auto_margin_count > 0 {
@@ -1420,9 +1422,11 @@ fn perform_absolute_layout_on_absolute_children(
                 },
                 height: {
                     let auto_margin_count = margin.top.is_none() as u8 + margin.bottom.is_none() as u8;
+                    // Min/max constraints re-solve the equation with the clamped
+                    // size as the computed size, so an auto size that was
+                    // clamped leaves free space for the margins too.
                     if auto_margin_count == 2
-                        && (free_space.height < 0.0 || (!uses_intrinsic_alignment(align)
-                            && (style_size.height.is_none() || style_size.height.unwrap() >= free_space.height)))
+                        && (free_space.height < 0.0 || top.is_none() || bottom.is_none())
                     {
                         0.0
                     } else if auto_margin_count > 0 {

@@ -11581,10 +11581,28 @@ fn build_text_words(
         return Vec::new();
     };
 
+    // This path cannot represent preserved tabs or line breaks, but a run of
+    // preserved spaces is just advance.
+    let preserves_spaces = rendered_parent(tree, id)
+        .and_then(|parent| styles.get(&parent))
+        .is_some_and(|style| {
+            matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Pre
+                    | crate::WhiteSpace::PreWrap
+                    | crate::WhiteSpace::BreakSpaces
+            )
+        })
+        && !contents.trim_ascii().is_empty()
+        && !contents
+            .bytes()
+            .any(|byte| byte != b' ' && byte.is_ascii_whitespace());
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_ascii_whitespace() {
+        if preserves_spaces {
+            display_text.push(c);
+        } else if c.is_ascii_whitespace() {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -11614,9 +11632,22 @@ fn build_text_words(
         }
     }
     if let Some(style) = rendered_parent(tree, id).and_then(|parent| styles.get(&parent)) {
+        let keep_leading_space = !preserves_spaces
+            && display_text.starts_with(' ')
+            && display_text.len() > 1
+            && matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap
+            )
+            && follows_inline_content(tree, id, styles);
         let shaped = build_shaped_word_leaves(
             id,
             &display_text,
+            if preserves_spaces {
+                usize::MAX
+            } else {
+                usize::from(keep_leading_space)
+            },
             style,
             taffy_tree,
             words,
@@ -11643,6 +11674,66 @@ fn build_text_words(
     )
 }
 
+/// Whether a text node's leading collapsed space separates it from content
+/// earlier on the same line. At a line start, or after another collapsible
+/// space, it has no advance.
+fn follows_inline_content(
+    tree: &DomTree,
+    text: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let mut current = text;
+    loop {
+        let mut previous = tree.with_node(current, |node| node.prev_sibling).flatten();
+        while let Some(id) = previous {
+            let is_text = tree
+                .with_node(id, |node| {
+                    matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
+                })
+                .unwrap_or(false);
+            if is_text {
+                let text = tree.text_content(id);
+                if !text.is_empty() {
+                    return !text.ends_with(|c: char| c.is_ascii_whitespace());
+                }
+            } else if let Some(style) = styles.get(&id) {
+                let out_of_flow = style.display == crate::Display::None
+                    || style.float.is_some()
+                    || matches!(style.position, Some(taffy::Position::Absolute));
+                if !out_of_flow {
+                    let is_break = tree
+                        .with_node(id, |node| {
+                            node.as_element().is_some_and(|e| e.local.as_ref() == "br")
+                        })
+                        .unwrap_or(false);
+                    if is_break || style.display != crate::Display::Inline {
+                        return false;
+                    }
+                    // An atomic inline keeps its own trailing space inside.
+                    return style.is_inline_block
+                        || style.is_replaced_box
+                        || !tree
+                            .text_content(id)
+                            .ends_with(|c: char| c.is_ascii_whitespace());
+                }
+            }
+            previous = tree.with_node(id, |node| node.prev_sibling).flatten();
+        }
+        // First in its parent: an ordinary inline wrapper continues the line
+        // of its own preceding content.
+        let Some(parent) = rendered_parent(tree, current) else {
+            return false;
+        };
+        let Some(style) = styles.get(&parent) else {
+            return false;
+        };
+        if style.display != crate::Display::Inline || style.is_inline_block {
+            return false;
+        }
+        current = parent;
+    }
+}
+
 /// Webfont-aware counterpart to [`build_word_leaves`].
 ///
 /// The general flex-wrap fallback still needs one independently placeable
@@ -11650,9 +11741,13 @@ fn build_text_words(
 /// retained `TextEngine`, then reuse that same item at paint time. This keeps
 /// loaded faces, variable axes, optical sizing, transforms, and glyph
 /// rasterization identical to the full inline-formatting-context path.
+///
+/// Whitespace-only tokens are dropped unless they are among the first
+/// `kept_space_tokens`.
 fn build_shaped_word_leaves(
     source_id: NodeId,
     text: &str,
+    kept_space_tokens: usize,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
     words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
@@ -11660,8 +11755,9 @@ fn build_shaped_word_leaves(
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
-    for token in tokenize_with_spaces(text) {
-        if token.trim_ascii().is_empty() {
+    for (index, token) in tokenize_with_spaces(text).into_iter().enumerate() {
+        let is_space = token.trim_ascii().is_empty();
+        if is_space && index >= kept_space_tokens {
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -11675,6 +11771,8 @@ fn build_shaped_word_leaves(
             return Vec::new();
         };
         let (width, height) = engine.measure_word(item);
+        // Like a whitespace-only text node, the space adds no line height.
+        let height = if is_space { 0.0 } else { height };
         let taffy_style = taffy::Style {
             size: taffy::Size {
                 width: taffy::Dimension::length(width.max(0.0)),
@@ -11788,7 +11886,7 @@ fn build_pseudo_content(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
-    let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
+    let shaped = build_shaped_word_leaves(id, content, 0, style, taffy_tree, words, engine, ifc_items);
     if !shaped.is_empty() {
         return shaped;
     }
@@ -25090,6 +25188,58 @@ mod tests {
             "A<br><br>B must form three 20px lines: {:?}",
             laid.rects[&consecutive]
         );
+    }
+
+    #[test]
+    fn leading_text_space_separates_atomic_inline_content() {
+        let tree = parse_html(
+            "<style>body{margin:0;font-size:16px} i{display:inline-block;width:20px;height:10px}\
+             p{margin:0;width:400px}</style>\
+             <p><i></i><span>A</span><i id=none></i></p>\
+             <p><i></i> <span>A</span><i id=between></i></p>\
+             <p><i></i><span> A</span><i id=inside></i></p>\
+             <p><i></i><span style='white-space:pre'>  A</span><i id=pre></i></p>\
+             <p><span> A</span><i id=start></i></p>\
+             <p>x <span> A</span><i id=collapsed></i></p>\
+             <p>x <span>A</span><i id=single></i></p>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        // Measure through the atomic box which follows the text.
+        let end = |id| laid.rects[&tree.get_element_by_id(id).unwrap()].x;
+
+        let space = end("between") - end("none");
+        assert!(space > 2.0, "space {space}");
+        assert!((end("inside") - end("between")).abs() < 0.6);
+        assert!((end("pre") - end("none") - 2.0 * space).abs() < 1.1);
+        assert!((end("start") - (end("none") - 20.0)).abs() < 0.6);
+        assert!((end("collapsed") - end("single")).abs() < 0.6);
+    }
+
+    #[test]
+    fn clamped_out_of_flow_boxes_center_with_auto_margins() {
+        let tree = parse_html(
+            "<style>body{margin:0;height:300px} #host{position:relative;width:600px;height:100px}\
+             #host div{position:absolute;left:0;right:0;margin:auto;height:10px}</style>\
+             <nav id=nav style='position:fixed;left:0;right:0;width:100%;max-width:500px;margin:0 auto'>x</nav>\
+             <div id=host>\
+             <div id=max style='max-width:200px'></div>\
+             <div id=wide style='width:400px'></div>\
+             <div id=oneauto style='max-width:200px;margin-right:0'></div>\
+             <div id=oneinset style='width:200px;left:auto'></div>\
+             <div id=overflow style='width:700px'></div>\
+             <div id=vertical style='top:0;bottom:0;width:50px;height:100%;max-height:20px'></div>\
+             </div>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!((rect("nav").x, rect("nav").width), (150.0, 500.0));
+        assert_eq!((rect("max").x, rect("max").width), (200.0, 200.0));
+        assert_eq!(rect("wide").x, 100.0);
+        assert_eq!(rect("oneauto").x, 400.0);
+        assert_eq!(rect("oneinset").x, 400.0);
+        assert_eq!(rect("overflow").x, 0.0);
+        assert_eq!(rect("vertical").y - rect("host").y, 40.0);
     }
 
     #[test]

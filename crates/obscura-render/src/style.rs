@@ -1402,7 +1402,13 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 if let Some(syntax) = style.color_syntax.as_mut() {
                     syntax.positions = None;
                 }
-                (style.background_repeat, style.background_tile_fit) = background_repetition(value);
+                // The retained image is the first `url()` layer; another
+                // layer's repetition must not apply to it.
+                let image_layer = split_top_level(value, ',')
+                    .into_iter()
+                    .find(|layer| parse_url(layer).is_some());
+                (style.background_repeat, style.background_tile_fit) =
+                    background_repetition(image_layer.unwrap_or(value));
                 style.background_origin = crate::BackgroundOrigin::default();
                 style.background_clip = crate::BackgroundClip::default();
                 if let Some((origin, clip)) = parse_background_box_shorthand(value) {
@@ -1425,7 +1431,9 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "background-position" => position::apply(style, value),
         "background-repeat" => {
-            (style.background_repeat, style.background_tile_fit) = background_repetition(value);
+            let first_layer = value.split(',').next().unwrap_or(value);
+            (style.background_repeat, style.background_tile_fit) =
+                background_repetition(first_layer);
         }
         "background-origin" => {
             style.background_origin = parse_background_origin(value).unwrap_or_default();
