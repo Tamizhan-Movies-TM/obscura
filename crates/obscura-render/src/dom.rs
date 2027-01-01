@@ -78,7 +78,15 @@ fn text_width(
 struct NativeButtonIntrinsicContent {
     text: String,
     atomic_width: f32,
+    /// Shaped advance of `text` when atomic inlines share its line. Those
+    /// buttons lay out word by word, so the label must be measured with the
+    /// same shaping for the line to fit.
+    label_width: Option<f32>,
 }
+
+/// Stands in for an atomic inline within collected button text, so the
+/// whitespace beside it survives collapsing. Control characters measure zero.
+const ATOMIC_MARKER: char = '\u{1}';
 
 /// Collect the normal-flow content that contributes to an auto-sized
 /// `<button>`'s intrinsic inline size.
@@ -94,6 +102,7 @@ fn native_button_intrinsic_content(
     root: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     font_size: f32,
+    engine: &mut crate::inline::TextEngine,
 ) -> NativeButtonIntrinsicContent {
     fn definite_inline_size(dimension: crate::Dimension, font_size: f32) -> Option<f32> {
         match dimension {
@@ -110,6 +119,7 @@ fn native_button_intrinsic_content(
         id: NodeId,
         styles: &HashMap<NodeId, crate::LayoutStyle>,
         font_size: f32,
+        engine: &mut crate::inline::TextEngine,
         content: &mut NativeButtonIntrinsicContent,
     ) {
         let Some(node) = tree.borrow_node(id) else {
@@ -149,6 +159,7 @@ fn native_button_intrinsic_content(
             if let Some(style) = style {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
                     content.atomic_width += outer_width(style, width);
+                    content.text.push(ATOMIC_MARKER);
                 }
             }
             return;
@@ -163,19 +174,68 @@ fn native_button_intrinsic_content(
             if !style.ignores_used_box_sizes() {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
                     content.atomic_width += outer_width(style, width);
+                    content.text.push(ATOMIC_MARKER);
                     return;
                 }
             }
         }
 
+        // An icon-font element draws its glyph from generated content.
+        let mut generated = |pseudo: Option<&crate::LayoutStyle>| {
+            let pseudo = pseudo?;
+            if pseudo.display == crate::Display::None
+                || matches!(pseudo.position, Some(taffy::Position::Absolute))
+            {
+                return None;
+            }
+            let text = pseudo.before_content.as_deref().filter(|text| !text.is_empty())?;
+            let item = engine.push_generated_text(text, pseudo)?;
+            Some(outer_width(pseudo, engine.measure_word(item).0))
+        };
+        let before = generated(style.and_then(|style| style.before_pseudo.as_deref()));
+        let after = generated(style.and_then(|style| style.after_pseudo.as_deref()));
+        if let Some(style) = style.filter(|style| style.display == crate::Display::Inline) {
+            content.atomic_width += outer_width(style, 0.0);
+        }
+        if let Some(width) = before {
+            content.atomic_width += width;
+            content.text.push(ATOMIC_MARKER);
+        }
         for child in rendered_children(tree, id) {
-            walk(tree, child, styles, font_size, content);
+            walk(tree, child, styles, font_size, engine, content);
+        }
+        if let Some(width) = after {
+            content.atomic_width += width;
+            content.text.push(ATOMIC_MARKER);
         }
     }
 
     let mut content = NativeButtonIntrinsicContent::default();
     for child in rendered_children(tree, root) {
-        walk(tree, child, styles, font_size, &mut content);
+        walk(tree, child, styles, font_size, engine, &mut content);
+    }
+    // Whitespace beside a flex or grid item does not render.
+    if styles.get(&root).is_some_and(|style| {
+        matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+    }) {
+        content.text.retain(|c| c != ATOMIC_MARKER);
+    }
+    let label = content.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.contains(ATOMIC_MARKER) {
+        if let Some(style) = styles.get(&root) {
+            let mut style = style.clone();
+            style.white_space = Some(crate::WhiteSpace::Pre);
+            let width = label
+                .split(ATOMIC_MARKER)
+                .filter(|text| !text.is_empty())
+                .filter_map(|text| {
+                    let item = engine.push_generated_text(text, &style)?;
+                    Some(engine.measure_word(item).0)
+                })
+                .sum::<f32>();
+            // Absorb rounding between the summed words and the whole label.
+            content.label_width = Some(if width > 0.0 { width + 0.05 } else { 0.0 });
+        }
     }
     content
 }
@@ -7226,7 +7286,7 @@ fn layout_dom_once(
                         let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
                         (
                             id,
-                            native_button_intrinsic_content(tree, id, &styles, font_size),
+                            native_button_intrinsic_content(tree, id, &styles, font_size, &mut engine),
                         )
                     })
             })
@@ -7277,14 +7337,18 @@ fn layout_dom_once(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let mut content_width = text_width(
-                    &label,
-                    font_size,
-                    bold,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
-                );
+                let mut content_width = intrinsic_content
+                    .and_then(|content| content.label_width)
+                    .unwrap_or_else(|| {
+                        text_width(
+                            &label,
+                            font_size,
+                            bold,
+                            style.font_family.as_deref(),
+                            style.letter_spacing.unwrap_or(0.0),
+                            style.word_spacing.unwrap_or(0.0),
+                        )
+                    });
                 content_width += intrinsic_content
                     .map(|content| content.atomic_width)
                     .unwrap_or(0.0);
@@ -7316,7 +7380,7 @@ fn layout_dom_once(
                 let after = pseudo_width(style.after_pseudo.as_deref());
                 let extra_parts = usize::from(before > 0.0) + usize::from(after > 0.0);
                 content_width += before + after;
-                if extra_parts > 0 && !label.is_empty() {
+                if extra_parts > 0 && label.chars().any(|c| c != ATOMIC_MARKER) {
                     content_width += style.column_gap.unwrap_or(0.0) * extra_parts as f32;
                 }
                 let horizontal_edges = style.padding.left
@@ -11610,6 +11674,32 @@ fn build_text_words(
         } else {
             display_text.push(c);
             in_space = false;
+        }
+    }
+
+    // A collapsible space at the start or end of its block container's
+    // content has no advance.
+    let container = rendered_parent(tree, id)
+        .and_then(|parent| styles.get(&parent))
+        .filter(|style| {
+            matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap
+            ) && (style.is_inline_block || style.display != crate::Display::Inline)
+        });
+    if let Some(container) = container {
+        let (first, last) = tree
+            .with_node(id, |node| (node.prev_sibling.is_none(), node.next_sibling.is_none()))
+            .unwrap_or((false, false));
+        let first =
+            first && container.before_pseudo.is_none() && container.before_content.is_none();
+        let last = last && container.after_pseudo.is_none() && container.after_content.is_none();
+        if display_text == " " {
+            if first != last {
+                return Vec::new();
+            }
+        } else if last && display_text.ends_with(' ') {
+            display_text.pop();
         }
     }
 
@@ -25213,6 +25303,27 @@ mod tests {
         assert!((end("pre") - end("none") - 2.0 * space).abs() < 1.1);
         assert!((end("start") - (end("none") - 20.0)).abs() < 0.6);
         assert!((end("collapsed") - end("single")).abs() < 0.6);
+    }
+
+    #[test]
+    fn auto_width_button_fits_generated_icon_and_label() {
+        let tree = parse_html(
+            "<style>body{margin:0} button{font-size:16px;line-height:20px;padding:0;border:0}\
+             i{display:inline-block;font-style:normal} i::before{content:'XX'} .gap{margin-right:8px}</style>\
+             <button id=plain>Search</button><br>\
+             <button id=icon><i></i> Search</button><br>\
+             <button id=gap><i class=gap></i>Search</button><br>\
+             <button id=pretty style='font-weight:700'>\n  <i></i>\n  Search\n </button><br>\
+             <button id=svg><svg width=16 height=16></svg> Search</button>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let plain = rect("plain");
+        for id in ["icon", "gap", "pretty", "svg"] {
+            assert!(rect(id).height < plain.height * 1.5, "{id} wrapped: {:?}", rect(id));
+            let extra = rect(id).width - plain.width;
+            assert!((16.0..36.0).contains(&extra), "{id} extra width {extra}");
+        }
     }
 
     #[test]

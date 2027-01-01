@@ -4664,6 +4664,7 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         let simple = !has_authored_transform(style)
             && !needs_group_layer(style)
             && style.background_image.is_none()
+            && style.background_blend_modes.is_empty()
             && style.mask_image.is_none()
             && gradients_supported
             && !style.background_clip_text
@@ -4962,6 +4963,24 @@ fn paint_canvas_background(
     let Some(path) = builder.finish() else {
         return;
     };
+
+    if !style.background_blend_modes.is_empty() {
+        paint_blended_background(
+            pixmap,
+            BackgroundGeometry {
+                origin_rect: *origin_rect,
+                clip_rect: *surface_rect,
+                clip_radii: crate::ResolvedBorderRadii::default(),
+            },
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            None,
+        );
+        return;
+    }
 
     if let Some(color) = style.background_color {
         let mut paint = Paint::default();
@@ -5893,6 +5912,7 @@ fn paint_laid_dom_scrolled(
             paint_box_shadows(&mut pixmap, style, &rect, element_clip_mask, false);
         }
         let background_mask = element_clip_mask;
+        let blended = !style.background_blend_modes.is_empty();
         // A linear-gradient background (heavily used by modern hero sections);
         // without this it paints white. Takes precedence over a solid color.
         // `background-clip: text` clips the background to the glyphs, so it must
@@ -5934,10 +5954,21 @@ fn paint_laid_dom_scrolled(
                     }
                 }
             }
-            if let Some(bg) = style.background_color {
+            if let Some(bg) = style.background_color.filter(|_| !blended) {
                 fill(bg);
             }
-            if !style.background_gradient_layers.is_empty() {
+            if blended {
+                paint_blended_background(
+                    &mut pixmap,
+                    background,
+                    style,
+                    root_font_size,
+                    viewport,
+                    base_url,
+                    image_cache,
+                    background_mask,
+                );
+            } else if !style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
                     paint_background_gradient_layers(
                         &mut pixmap,
@@ -6024,7 +6055,7 @@ fn paint_laid_dom_scrolled(
                     &mut pixmap,
                     image_cache,
                 );
-            } else if let Some(bg_url) = &style.background_image {
+            } else if let Some(bg_url) = style.background_image.as_ref().filter(|_| !blended) {
                 paint_background_image(
                     bg_url,
                     base_url,
@@ -10620,6 +10651,109 @@ fn image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
     Some(metadata)
 }
 
+/// Paint a background whose layers use `background-blend-mode`. Each layer
+/// blends with the layers and color below it, isolated from the page.
+fn paint_blended_background(
+    pixmap: &mut Pixmap,
+    geometry: BackgroundGeometry,
+    style: &crate::LayoutStyle,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    base_url: Option<&str>,
+    image_cache: &mut RenderResourceCache,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let clip = geometry.clip_rect;
+    let left = clip.x.max(0.0).floor();
+    let top = clip.y.max(0.0).floor();
+    let right = (clip.x + clip.width).min(pixmap.width() as f32).ceil();
+    let bottom = (clip.y + clip.height).min(pixmap.height() as f32).ceil();
+    if !(right > left && bottom > top) {
+        return;
+    }
+    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    let shift = |rect: crate::Rect| crate::Rect { x: rect.x - left, y: rect.y - top, ..rect };
+    let geometry = BackgroundGeometry {
+        origin_rect: shift(geometry.origin_rect),
+        clip_rect: shift(geometry.clip_rect),
+        clip_radii: geometry.clip_radii,
+    };
+    let Some(path) = background_clip_path(geometry) else {
+        return;
+    };
+    let Some(mut group) = Pixmap::new(width, height) else {
+        return;
+    };
+    if let Some(color) = style.background_color {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        paint.anti_alias = !geometry.clip_radii.is_zero();
+        group.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let gradients = style.background_gradient_layers.len();
+    let image_index = style
+        .background_image
+        .as_ref()
+        .map(|_| style.background_image_layer.min(gradients));
+    let count = gradients + usize::from(image_index.is_some());
+    let mut layer_style = style.clone();
+    for index in (0..count).rev() {
+        let Some(mut layer) = Pixmap::new(width, height) else {
+            return;
+        };
+        if image_index == Some(index) {
+            if let Some(url) = &style.background_image {
+                paint_background_image(
+                    url,
+                    base_url,
+                    &geometry.origin_rect,
+                    &geometry.clip_rect,
+                    geometry.clip_radii,
+                    style,
+                    root_font_size,
+                    viewport,
+                    &mut layer,
+                    image_cache,
+                    None,
+                );
+            }
+        } else {
+            let gradient = index - usize::from(image_index.is_some_and(|image| image < index));
+            layer_style.background_gradient_layers =
+                vec![style.background_gradient_layers[gradient].clone()];
+            layer_style.background_gradient_layer_geometry =
+                vec![style.background_gradient_layer_geometry.get(gradient).cloned().flatten()];
+            paint_background_gradient_layers(
+                &mut layer,
+                &path,
+                &geometry.origin_rect,
+                &geometry.clip_rect,
+                geometry.clip_radii,
+                &layer_style,
+                root_font_size,
+                viewport,
+                None,
+                1.0,
+            );
+        }
+        let modes = &style.background_blend_modes;
+        let paint = tiny_skia::PixmapPaint {
+            blend_mode: modes[index % modes.len()],
+            ..tiny_skia::PixmapPaint::default()
+        };
+        group.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+    }
+    pixmap.draw_pixmap(
+        left as i32,
+        top as i32,
+        group.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        Transform::identity(),
+        mask,
+    );
+}
+
 /// One axis of an image background: where a tile starts, its used size, and
 /// the distance between copies.
 struct BackgroundImageAxis {
@@ -11034,7 +11168,19 @@ fn paint_in_flow_generated_box(
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    let blended = !style.background_blend_modes.is_empty();
+    if blended && style.mask_image.is_none() && !style.background_clip_text {
+        paint_blended_background(
+            pixmap,
+            background,
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            background_mask.as_ref(),
+        );
+    } else if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -11132,7 +11278,7 @@ fn paint_in_flow_generated_box(
             pixmap,
             image_cache,
         );
-    } else if let Some(background_url) = &style.background_image {
+    } else if let Some(background_url) = style.background_image.as_ref().filter(|_| !blended) {
         paint_background_image(
             background_url,
             base_url,
@@ -11262,7 +11408,19 @@ fn paint_positioned_pseudo(
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    let blended = !style.background_blend_modes.is_empty();
+    if blended && style.mask_image.is_none() && !style.background_clip_text {
+        paint_blended_background(
+            pixmap,
+            background,
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            background_mask.as_ref(),
+        );
+    } else if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -11359,7 +11517,7 @@ fn paint_positioned_pseudo(
             pixmap,
             image_cache,
         );
-    } else if let Some(bg_url) = &style.background_image {
+    } else if let Some(bg_url) = style.background_image.as_ref().filter(|_| !blended) {
         paint_background_image(
             bg_url,
             base_url,
@@ -17894,6 +18052,62 @@ mod tests {
         assert!(blue(402, 2) && !blue(412, 2), "another layer's repeat must not apply");
         // Three 30px copies with 5px gutters.
         assert!(blue(505, 5) && blue(540, 5) && blue(575, 5) && !blue(533, 5), "space");
+    }
+
+    #[test]
+    fn background_blend_mode_mixes_layers_in_authored_order() {
+        let image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='10'%20height='10'%3E%3Crect%20width='10'%20height='10'%20fill='white'/%3E%3C/svg%3E";
+        let url = format!("url(&quot;{image}&quot;)");
+        let cell = |x: u32, css: &str| {
+            format!("<div style=\"position:absolute;top:0;left:{x}px;width:20px;height:20px;{css}\"></div>")
+        };
+        let green = "linear-gradient(rgb(0,128,0),rgb(0,128,0))";
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:red'>{}{}{}{}{}</body></html>",
+            cell(0, &format!("background-image:{url},{green};background-blend-mode:darken")),
+            cell(20, &format!("background-image:{url},{green};background-blend-mode:normal")),
+            cell(40, "background:linear-gradient(blue,blue) rgb(255,255,0);background-blend-mode:multiply"),
+            cell(60, &format!("background-image:{url},{green};background-blend-mode:darken,bogus")),
+            cell(80, &format!("background-image:{green},{url};background-blend-mode:difference")),
+        ));
+        let pixmap = paint_dom(&tree, (100.0, 20.0), None).expect("pixmap");
+        let pixel = |x| {
+            let pixel = pixmap.pixel(x, 10).expect("pixel");
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(pixel(10), (0, 128, 0), "darken keeps the darker layer, isolated from the page");
+        assert_eq!(pixel(30), (255, 255, 255), "normal");
+        assert_eq!(pixel(50), (0, 0, 0), "multiply with the background color");
+        assert_eq!(pixel(70), (255, 255, 255), "an invalid list is ignored");
+        assert_eq!(pixel(90), (255, 127, 255), "gradient above the image");
+    }
+
+    #[test]
+    fn background_shorthand_positions_its_image() {
+        let image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='10'%20height='10'%3E%3Crect%20width='10'%20height='10'%20fill='blue'/%3E%3C/svg%3E";
+        let url = format!("url(&quot;{image}&quot;)");
+        let cell = |x: u32, css: &str| {
+            format!("<div style=\"position:absolute;top:0;left:{x}px;width:50px;height:50px;{css}\"></div>")
+        };
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:white'>{}{}{}{}{}</body></html>",
+            cell(0, &format!("background:{url} center no-repeat")),
+            cell(50, &format!("background:#fff {url} no-repeat right 5px top 5px")),
+            cell(100, &format!("background:{url} 0 100%/20px 20px no-repeat")),
+            cell(150, &format!("background:{url} no-repeat")),
+            cell(200, &format!("background:no-repeat {url} 30px 5px,linear-gradient(red,red)")),
+        ));
+        let pixmap = paint_dom(&tree, (250.0, 50.0), None).expect("pixmap");
+        let blue = |x, y| {
+            let pixel = pixmap.pixel(x, y).expect("pixel");
+            pixel.blue() > 200 && pixel.red() < 60
+        };
+        assert!(blue(25, 25) && !blue(5, 5), "center");
+        assert!(blue(90, 10) && !blue(97, 2), "edge offsets");
+        assert!(blue(115, 45) && !blue(115, 25), "position before size");
+        assert!(blue(155, 5), "initial position");
+        let corner = pixmap.pixel(202, 48).expect("pixel");
+        assert!(corner.red() > 200 && corner.blue() < 60, "gradient still fills its box");
     }
 
     #[test]
