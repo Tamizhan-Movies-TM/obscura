@@ -4664,6 +4664,7 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
         let simple = !has_authored_transform(style)
             && !needs_group_layer(style)
             && style.background_image.is_none()
+            && style.background_blend_modes.is_empty()
             && style.mask_image.is_none()
             && gradients_supported
             && !style.background_clip_text
@@ -4963,6 +4964,24 @@ fn paint_canvas_background(
         return;
     };
 
+    if !style.background_blend_modes.is_empty() {
+        paint_blended_background(
+            pixmap,
+            BackgroundGeometry {
+                origin_rect: *origin_rect,
+                clip_rect: *surface_rect,
+                clip_radii: crate::ResolvedBorderRadii::default(),
+            },
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            None,
+        );
+        return;
+    }
+
     if let Some(color) = style.background_color {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -5031,34 +5050,19 @@ fn paint_canvas_background(
     }
 
     if let Some(url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
+        paint_background_image(
             url,
             base_url,
             origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            style.font_size.unwrap_or(16.0),
+            surface_rect,
+            crate::ResolvedBorderRadii::default(),
+            style,
             root_font_size,
             viewport,
+            pixmap,
             image_cache,
-        ) {
-            paint_image(
-                url,
-                base_url,
-                &image_rect,
-                surface_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                crate::ResolvedBorderRadii::default(),
-                None,
-            );
-        }
+            None,
+        );
     }
 }
 
@@ -5908,6 +5912,7 @@ fn paint_laid_dom_scrolled(
             paint_box_shadows(&mut pixmap, style, &rect, element_clip_mask, false);
         }
         let background_mask = element_clip_mask;
+        let blended = !style.background_blend_modes.is_empty();
         // A linear-gradient background (heavily used by modern hero sections);
         // without this it paints white. Takes precedence over a solid color.
         // `background-clip: text` clips the background to the glyphs, so it must
@@ -5949,10 +5954,21 @@ fn paint_laid_dom_scrolled(
                     }
                 }
             }
-            if let Some(bg) = style.background_color {
+            if let Some(bg) = style.background_color.filter(|_| !blended) {
                 fill(bg);
             }
-            if !style.background_gradient_layers.is_empty() {
+            if blended {
+                paint_blended_background(
+                    &mut pixmap,
+                    background,
+                    style,
+                    root_font_size,
+                    viewport,
+                    base_url,
+                    image_cache,
+                    background_mask,
+                );
+            } else if !style.background_gradient_layers.is_empty() {
                 if let Some(path) = background_path.as_ref() {
                     paint_background_gradient_layers(
                         &mut pixmap,
@@ -6039,41 +6055,20 @@ fn paint_laid_dom_scrolled(
                     &mut pixmap,
                     image_cache,
                 );
-            } else if let Some(bg_url) = &style.background_image {
-                if let Some(img_rect) = background_image_rect(
+            } else if let Some(bg_url) = style.background_image.as_ref().filter(|_| !blended) {
+                paint_background_image(
                     bg_url,
                     base_url,
                     &background.origin_rect,
-                    style.background_size,
-                    style.background_size_expression.as_deref(),
-                    style.background_size_fit,
-                    style.background_position,
-                    style.font_size.unwrap_or(16.0),
+                    &background.clip_rect,
+                    background.clip_radii,
+                    style,
                     root_font_size,
                     viewport,
+                    &mut pixmap,
                     image_cache,
-                ) {
-                    // A background layer is always clipped to its owner's border
-                    // box and then to inherited overflow. Keep its full destination
-                    // rect separate from that clip: intersecting first and then
-                    // scaling would resize a partially clipped image.
-                    if background.clip_rect.width > 0.0 && background.clip_rect.height > 0.0 {
-                        paint_image(
-                            bg_url,
-                            base_url,
-                            &img_rect,
-                            &background.clip_rect,
-                            crate::ObjectFit::Fill,
-                            crate::ObjectPosition::default(),
-                            &mut pixmap,
-                            image_cache,
-                            None,
-                            None,
-                            background.clip_radii,
-                            background_mask,
-                        );
-                    }
-                }
+                    background_mask,
+                );
             }
         }
         if box_on_surface && !paints_inline_fragments {
@@ -7024,34 +7019,19 @@ fn paint_inline_fragment_decorations(
                 image_cache,
             );
         } else if let Some(background_url) = &fragment_style.background_image {
-            if let Some(image_rect) = background_image_rect(
+            paint_background_image(
                 background_url,
                 base_url,
                 &background_origin,
-                fragment_style.background_size,
-                fragment_style.background_size_expression.as_deref(),
-                fragment_style.background_size_fit,
-                fragment_style.background_position,
-                fragment_style.font_size.unwrap_or(16.0),
+                &background.clip_rect,
+                background.clip_radii,
+                &fragment_style,
                 root_font_size,
                 viewport,
+                pixmap,
                 image_cache,
-            ) {
-                paint_image(
-                    background_url,
-                    base_url,
-                    &image_rect,
-                    &background.clip_rect,
-                    crate::ObjectFit::Fill,
-                    crate::ObjectPosition::default(),
-                    pixmap,
-                    image_cache,
-                    None,
-                    None,
-                    background.clip_radii,
-                    ancestor_clip_mask,
-                );
-            }
+                ancestor_clip_mask,
+            );
         }
         paint_box_shadows(pixmap, &fragment_style, &fragment, ancestor_clip_mask, true);
         paint_css_border(
@@ -10671,6 +10651,337 @@ fn image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
     Some(metadata)
 }
 
+/// Paint a background whose layers use `background-blend-mode`. Each layer
+/// blends with the layers and color below it, isolated from the page.
+fn paint_blended_background(
+    pixmap: &mut Pixmap,
+    geometry: BackgroundGeometry,
+    style: &crate::LayoutStyle,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    base_url: Option<&str>,
+    image_cache: &mut RenderResourceCache,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let clip = geometry.clip_rect;
+    let left = clip.x.max(0.0).floor();
+    let top = clip.y.max(0.0).floor();
+    let right = (clip.x + clip.width).min(pixmap.width() as f32).ceil();
+    let bottom = (clip.y + clip.height).min(pixmap.height() as f32).ceil();
+    if !(right > left && bottom > top) {
+        return;
+    }
+    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+    let shift = |rect: crate::Rect| crate::Rect { x: rect.x - left, y: rect.y - top, ..rect };
+    let geometry = BackgroundGeometry {
+        origin_rect: shift(geometry.origin_rect),
+        clip_rect: shift(geometry.clip_rect),
+        clip_radii: geometry.clip_radii,
+    };
+    let Some(path) = background_clip_path(geometry) else {
+        return;
+    };
+    let Some(mut group) = Pixmap::new(width, height) else {
+        return;
+    };
+    if let Some(color) = style.background_color {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        paint.anti_alias = !geometry.clip_radii.is_zero();
+        group.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let gradients = style.background_gradient_layers.len();
+    let image_index = style
+        .background_image
+        .as_ref()
+        .map(|_| style.background_image_layer.min(gradients));
+    let count = gradients + usize::from(image_index.is_some());
+    let mut layer_style = style.clone();
+    for index in (0..count).rev() {
+        let Some(mut layer) = Pixmap::new(width, height) else {
+            return;
+        };
+        if image_index == Some(index) {
+            if let Some(url) = &style.background_image {
+                paint_background_image(
+                    url,
+                    base_url,
+                    &geometry.origin_rect,
+                    &geometry.clip_rect,
+                    geometry.clip_radii,
+                    style,
+                    root_font_size,
+                    viewport,
+                    &mut layer,
+                    image_cache,
+                    None,
+                );
+            }
+        } else {
+            let gradient = index - usize::from(image_index.is_some_and(|image| image < index));
+            layer_style.background_gradient_layers =
+                vec![style.background_gradient_layers[gradient].clone()];
+            layer_style.background_gradient_layer_geometry =
+                vec![style.background_gradient_layer_geometry.get(gradient).cloned().flatten()];
+            paint_background_gradient_layers(
+                &mut layer,
+                &path,
+                &geometry.origin_rect,
+                &geometry.clip_rect,
+                geometry.clip_radii,
+                &layer_style,
+                root_font_size,
+                viewport,
+                None,
+                1.0,
+            );
+        }
+        let modes = &style.background_blend_modes;
+        let paint = tiny_skia::PixmapPaint {
+            blend_mode: modes[index % modes.len()],
+            ..tiny_skia::PixmapPaint::default()
+        };
+        group.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+    }
+    pixmap.draw_pixmap(
+        left as i32,
+        top as i32,
+        group.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        Transform::identity(),
+        mask,
+    );
+}
+
+/// One axis of an image background: where a tile starts, its used size, and
+/// the distance between copies.
+struct BackgroundImageAxis {
+    start: f32,
+    size: f32,
+    stride: f32,
+    repeat: bool,
+}
+
+impl BackgroundImageAxis {
+    fn resolve(
+        start: f32,
+        size: f32,
+        origin: (f32, f32),
+        clip: (f32, f32),
+        repeat: bool,
+        fit: crate::BackgroundTileFit,
+    ) -> Self {
+        use crate::BackgroundTileFit::{Round, Space};
+        let (mut start, mut size, mut repeat) = (start, size, repeat);
+        let mut stride = size;
+        if repeat && origin.1 > 0.0 {
+            let count = origin.1 / size;
+            if fit == Round {
+                size = origin.1 / count.round().max(1.0);
+                stride = size;
+                start = origin.0;
+            } else if fit == Space {
+                // Only two or more copies override background-position.
+                let copies = (count + 0.001).floor();
+                repeat = copies >= 2.0;
+                if repeat {
+                    stride = (origin.1 - size) / (copies - 1.0);
+                    start = origin.0;
+                }
+            }
+        }
+        // A tile which already spans the painting area needs no copies.
+        if start <= clip.0 + 0.5 && start + size >= clip.0 + clip.1 - 0.5 {
+            repeat = false;
+        }
+        Self { start, size, stride, repeat }
+    }
+
+    /// Half-open range of copies intersecting `from..to`.
+    fn visible_copies(&self, from: f32, to: f32) -> (i64, i64) {
+        if !self.repeat {
+            return (0, 1);
+        }
+        (
+            ((from - self.start) / self.stride).floor() as i64,
+            ((to - self.start) / self.stride).ceil() as i64,
+        )
+    }
+
+    /// Device-aligned start and size of one copy. Touching copies share an
+    /// edge, so fractional sizes cannot open seams.
+    fn copy(&self, index: i64) -> (f32, f32) {
+        let start = self.start + index as f32 * self.stride;
+        let end = (start + self.size).round();
+        (start.round(), (end - start.round()).max(1.0))
+    }
+}
+
+/// Paint the `url()` layer of a background, honoring `background-repeat`.
+fn paint_background_image(
+    src: &str,
+    base_url: Option<&str>,
+    origin_rect: &crate::Rect,
+    clip_rect: &crate::Rect,
+    clip_radii: crate::ResolvedBorderRadii,
+    style: &crate::LayoutStyle,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    pixmap: &mut Pixmap,
+    image_cache: &mut RenderResourceCache,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    if clip_rect.width <= 0.0 || clip_rect.height <= 0.0 {
+        return;
+    }
+    let Some(rect) = background_image_rect(
+        src,
+        base_url,
+        origin_rect,
+        style.background_size,
+        style.background_size_expression.as_deref(),
+        style.background_size_fit,
+        style.background_position,
+        style.font_size.unwrap_or(16.0),
+        root_font_size,
+        viewport,
+        image_cache,
+    ) else {
+        return;
+    };
+    let repeats = style.background_repeat.unwrap_or((true, true));
+    let x_axis = BackgroundImageAxis::resolve(
+        rect.x,
+        rect.width,
+        (origin_rect.x, origin_rect.width),
+        (clip_rect.x, clip_rect.width),
+        repeats.0,
+        style.background_tile_fit[0],
+    );
+    let y_axis = BackgroundImageAxis::resolve(
+        rect.y,
+        rect.height,
+        (origin_rect.y, origin_rect.height),
+        (clip_rect.y, clip_rect.height),
+        repeats.1,
+        style.background_tile_fit[1],
+    );
+    let mut paint_copy = |rect: &crate::Rect, pixmap: &mut Pixmap| {
+        paint_image(
+            src,
+            base_url,
+            rect,
+            clip_rect,
+            crate::ObjectFit::Fill,
+            crate::ObjectPosition::default(),
+            pixmap,
+            image_cache,
+            None,
+            None,
+            clip_radii,
+            mask,
+        )
+    };
+    if !x_axis.repeat && !y_axis.repeat {
+        let rect = crate::Rect {
+            x: x_axis.start,
+            y: y_axis.start,
+            width: x_axis.size,
+            height: y_axis.size,
+        };
+        paint_copy(&rect, pixmap);
+        return;
+    }
+
+    let left = clip_rect.x.max(0.0);
+    let top = clip_rect.y.max(0.0);
+    let right = (clip_rect.x + clip_rect.width).min(pixmap.width() as f32);
+    let bottom = (clip_rect.y + clip_rect.height).min(pixmap.height() as f32);
+    if left >= right || top >= bottom {
+        return;
+    }
+    let columns = x_axis.visible_copies(left, right);
+    let rows = y_axis.visible_copies(top, bottom);
+    let copies = (columns.1 - columns.0).saturating_mul(rows.1 - rows.0);
+    if copies <= 4 {
+        for row in rows.0..rows.1 {
+            let (y, height) = y_axis.copy(row);
+            for column in columns.0..columns.1 {
+                let (x, width) = x_axis.copy(column);
+                paint_copy(&crate::Rect { x, y, width, height }, pixmap);
+            }
+        }
+        return;
+    }
+
+    // Rasterize one copy plus its gutter, then repeat it with a single fill so
+    // the cost does not depend on the number of copies.
+    let backing = |axis: &BackgroundImageAxis| {
+        let pixels = axis.stride.round().clamp(1.0, 4096.0);
+        let image = (axis.size * pixels / axis.stride).round().clamp(1.0, pixels);
+        (pixels, image)
+    };
+    let (backing_w, image_w) = backing(&x_axis);
+    let (backing_h, image_h) = backing(&y_axis);
+    let Some(mut tile) = Pixmap::new(backing_w as u32, backing_h as u32) else {
+        return;
+    };
+    let tile_rect = crate::Rect { x: 0.0, y: 0.0, width: image_w, height: image_h };
+    if !paint_image(
+        src,
+        base_url,
+        &tile_rect,
+        &tile_rect,
+        crate::ObjectFit::Fill,
+        crate::ObjectPosition::default(),
+        &mut tile,
+        image_cache,
+        None,
+        None,
+        crate::ResolvedBorderRadii::default(),
+        None,
+    ) {
+        return;
+    }
+    let (x, width) = if x_axis.repeat { (left, right - left) } else { x_axis.copy(0) };
+    let (y, height) = if y_axis.repeat { (top, bottom - top) } else { y_axis.copy(0) };
+    let band = crate::Rect { x, y, width, height };
+    let Some(area) = band
+        .intersect(&crate::Rect { x: left, y: top, width: right - left, height: bottom - top })
+        .and_then(|area| Rect::from_xywh(area.x, area.y, area.width, area.height))
+    else {
+        return;
+    };
+    let rounded_mask = (!clip_radii.is_zero())
+        .then(|| {
+            let rounded = rounded_box_clip_mask_radii(
+                pixmap.width(),
+                pixmap.height(),
+                clip_rect,
+                clip_radii,
+            );
+            intersect_clip_masks(rounded, mask)
+        })
+        .flatten();
+    let (sx, sy) = (x_axis.stride / backing_w, y_axis.stride / backing_h);
+    let quality = if sx == 1.0 && sy == 1.0 {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    let mut paint = Paint::default();
+    paint.anti_alias = false;
+    paint.shader = Pattern::new(
+        tile.as_ref(),
+        SpreadMode::Repeat,
+        quality,
+        1.0,
+        Transform::from_row(sx, 0.0, 0.0, sy, x_axis.start.round(), y_axis.start.round()),
+    );
+    pixmap.fill_rect(area, &paint, Transform::identity(), rounded_mask.as_ref().or(mask));
+}
+
 fn background_image_rect(
     src: &str,
     base_url: Option<&str>,
@@ -10857,7 +11168,19 @@ fn paint_in_flow_generated_box(
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    let blended = !style.background_blend_modes.is_empty();
+    if blended && style.mask_image.is_none() && !style.background_clip_text {
+        paint_blended_background(
+            pixmap,
+            background,
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            background_mask.as_ref(),
+        );
+    } else if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -10955,35 +11278,20 @@ fn paint_in_flow_generated_box(
             pixmap,
             image_cache,
         );
-    } else if let Some(background_url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
+    } else if let Some(background_url) = style.background_image.as_ref().filter(|_| !blended) {
+        paint_background_image(
             background_url,
             base_url,
             &background.origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            style.font_size.unwrap_or(16.0),
+            &background.clip_rect,
+            background.clip_radii,
+            style,
             root_font_size,
             viewport,
+            pixmap,
             image_cache,
-        ) {
-            paint_image(
-                background_url,
-                base_url,
-                &image_rect,
-                &background.clip_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                background.clip_radii,
-                background_mask.as_ref(),
-            );
-        }
+            background_mask.as_ref(),
+        );
     }
 
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), true);
@@ -11100,7 +11408,19 @@ fn paint_positioned_pseudo(
         background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), false);
     let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
+    let blended = !style.background_blend_modes.is_empty();
+    if blended && style.mask_image.is_none() && !style.background_clip_text {
+        paint_blended_background(
+            pixmap,
+            background,
+            style,
+            root_font_size,
+            viewport,
+            base_url,
+            image_cache,
+            background_mask.as_ref(),
+        );
+    } else if style.mask_image.is_none() && !style.background_clip_text {
         if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -11197,35 +11517,20 @@ fn paint_positioned_pseudo(
             pixmap,
             image_cache,
         );
-    } else if let Some(bg_url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
+    } else if let Some(bg_url) = style.background_image.as_ref().filter(|_| !blended) {
+        paint_background_image(
             bg_url,
             base_url,
             &background.origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            em,
+            &background.clip_rect,
+            background.clip_radii,
+            style,
             root_font_size,
             viewport,
+            pixmap,
             image_cache,
-        ) {
-            paint_image(
-                bg_url,
-                base_url,
-                &image_rect,
-                &background.clip_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                background.clip_radii,
-                background_mask.as_ref(),
-            );
-        }
+            background_mask.as_ref(),
+        );
     }
     paint_box_shadows(pixmap, style, &rect, element_clip_mask.as_ref(), true);
     paint_css_border(
@@ -17711,6 +18016,98 @@ mod tests {
             image.blue() > 200 && image.red() < 60,
             "the 20x10 intrinsic image must anchor at bottom right"
         );
+    }
+
+    #[test]
+    fn image_backgrounds_tile_along_their_repeated_axes() {
+        // A 10x10 tile whose left half is blue and right half transparent.
+        let image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='10'%20height='10'%3E%3Crect%20width='5'%20height='10'%20fill='blue'/%3E%3C/svg%3E";
+        let cell = |x: u32, css: &str| {
+            format!(
+                "<div style=\"position:absolute;top:0;left:{x}px;width:100px;height:40px;{css}\"></div>"
+            )
+        };
+        let url = format!("url(&quot;{image}&quot;)");
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:white'>{}{}{}{}{}{}</body></html>",
+            cell(0, &format!("background:{url}")),
+            cell(100, &format!("background-image:{url};background-repeat:repeat-x")),
+            cell(200, &format!("background:{url} repeat-y")),
+            cell(300, &format!("background-image:{url};background-size:contain")),
+            cell(400, &format!("background:{url} no-repeat, linear-gradient(red,red) repeat")),
+            cell(500, &format!("background-image:{url};background-size:30px 10px;background-repeat:space no-repeat")),
+        ));
+        let pixmap = paint_dom(&tree, (600.0, 60.0), None).expect("pixmap");
+        let blue = |x, y| {
+            let pixel = pixmap.pixel(x, y).expect("pixel");
+            pixel.blue() > 200 && pixel.red() < 60
+        };
+
+        assert!(blue(2, 2) && blue(92, 32) && !blue(97, 32), "both axes");
+        assert!(!blue(2, 42), "copies stay inside the painting area");
+        assert!(blue(192, 2) && !blue(102, 12), "repeat-x");
+        assert!(blue(202, 32) && !blue(212, 2), "repeat-y");
+        // 40px contained copies at 0, 40, and a clipped one at 80.
+        assert!(blue(305, 20) && blue(345, 20) && blue(385, 20) && !blue(330, 20), "contain");
+        assert!(blue(402, 2) && !blue(412, 2), "another layer's repeat must not apply");
+        // Three 30px copies with 5px gutters.
+        assert!(blue(505, 5) && blue(540, 5) && blue(575, 5) && !blue(533, 5), "space");
+    }
+
+    #[test]
+    fn background_blend_mode_mixes_layers_in_authored_order() {
+        let image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='10'%20height='10'%3E%3Crect%20width='10'%20height='10'%20fill='white'/%3E%3C/svg%3E";
+        let url = format!("url(&quot;{image}&quot;)");
+        let cell = |x: u32, css: &str| {
+            format!("<div style=\"position:absolute;top:0;left:{x}px;width:20px;height:20px;{css}\"></div>")
+        };
+        let green = "linear-gradient(rgb(0,128,0),rgb(0,128,0))";
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:red'>{}{}{}{}{}</body></html>",
+            cell(0, &format!("background-image:{url},{green};background-blend-mode:darken")),
+            cell(20, &format!("background-image:{url},{green};background-blend-mode:normal")),
+            cell(40, "background:linear-gradient(blue,blue) rgb(255,255,0);background-blend-mode:multiply"),
+            cell(60, &format!("background-image:{url},{green};background-blend-mode:darken,bogus")),
+            cell(80, &format!("background-image:{green},{url};background-blend-mode:difference")),
+        ));
+        let pixmap = paint_dom(&tree, (100.0, 20.0), None).expect("pixmap");
+        let pixel = |x| {
+            let pixel = pixmap.pixel(x, 10).expect("pixel");
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(pixel(10), (0, 128, 0), "darken keeps the darker layer, isolated from the page");
+        assert_eq!(pixel(30), (255, 255, 255), "normal");
+        assert_eq!(pixel(50), (0, 0, 0), "multiply with the background color");
+        assert_eq!(pixel(70), (255, 255, 255), "an invalid list is ignored");
+        assert_eq!(pixel(90), (255, 127, 255), "gradient above the image");
+    }
+
+    #[test]
+    fn background_shorthand_positions_its_image() {
+        let image = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='10'%20height='10'%3E%3Crect%20width='10'%20height='10'%20fill='blue'/%3E%3C/svg%3E";
+        let url = format!("url(&quot;{image}&quot;)");
+        let cell = |x: u32, css: &str| {
+            format!("<div style=\"position:absolute;top:0;left:{x}px;width:50px;height:50px;{css}\"></div>")
+        };
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:white'>{}{}{}{}{}</body></html>",
+            cell(0, &format!("background:{url} center no-repeat")),
+            cell(50, &format!("background:#fff {url} no-repeat right 5px top 5px")),
+            cell(100, &format!("background:{url} 0 100%/20px 20px no-repeat")),
+            cell(150, &format!("background:{url} no-repeat")),
+            cell(200, &format!("background:no-repeat {url} 30px 5px,linear-gradient(red,red)")),
+        ));
+        let pixmap = paint_dom(&tree, (250.0, 50.0), None).expect("pixmap");
+        let blue = |x, y| {
+            let pixel = pixmap.pixel(x, y).expect("pixel");
+            pixel.blue() > 200 && pixel.red() < 60
+        };
+        assert!(blue(25, 25) && !blue(5, 5), "center");
+        assert!(blue(90, 10) && !blue(97, 2), "edge offsets");
+        assert!(blue(115, 45) && !blue(115, 25), "position before size");
+        assert!(blue(155, 5), "initial position");
+        let corner = pixmap.pixel(202, 48).expect("pixel");
+        assert!(corner.red() > 200 && corner.blue() < 60, "gradient still fills its box");
     }
 
     #[test]

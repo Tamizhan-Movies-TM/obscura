@@ -191,6 +191,29 @@ pub(super) fn first(value: &str) -> Option<BackgroundPosition> {
     Some(Layers::parse(value, DEFAULT)?.first())
 }
 
+/// The `<position>` part of one `background` shorthand layer.
+pub(super) fn from_shorthand(layer: &str) -> Option<String> {
+    let mut position = Vec::new();
+    for token in split_ws_paren(layer) {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains('(') && !lower.starts_with("calc(") {
+            continue;
+        }
+        // `<position> / <size>`: whatever follows the slash is not a position.
+        let parts = split_top_level(&lower, '/');
+        let value = parts.first().map_or("", |part| part.trim());
+        if matches!(value, "left" | "right" | "top" | "bottom" | "center")
+            || DEFAULT.numeric(value).is_some()
+        {
+            position.push(value.to_string());
+        }
+        if parts.len() > 1 {
+            break;
+        }
+    }
+    (!position.is_empty()).then(|| position.join(" "))
+}
+
 pub(super) fn apply(style: &mut LayoutStyle, value: &str) {
     let Some(layers) = Layers::parse(
         value,

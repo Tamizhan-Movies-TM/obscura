@@ -78,7 +78,15 @@ fn text_width(
 struct NativeButtonIntrinsicContent {
     text: String,
     atomic_width: f32,
+    /// Shaped advance of `text` when atomic inlines share its line. Those
+    /// buttons lay out word by word, so the label must be measured with the
+    /// same shaping for the line to fit.
+    label_width: Option<f32>,
 }
+
+/// Stands in for an atomic inline within collected button text, so the
+/// whitespace beside it survives collapsing. Control characters measure zero.
+const ATOMIC_MARKER: char = '\u{1}';
 
 /// Collect the normal-flow content that contributes to an auto-sized
 /// `<button>`'s intrinsic inline size.
@@ -94,6 +102,7 @@ fn native_button_intrinsic_content(
     root: NodeId,
     styles: &HashMap<NodeId, crate::LayoutStyle>,
     font_size: f32,
+    engine: &mut crate::inline::TextEngine,
 ) -> NativeButtonIntrinsicContent {
     fn definite_inline_size(dimension: crate::Dimension, font_size: f32) -> Option<f32> {
         match dimension {
@@ -110,6 +119,7 @@ fn native_button_intrinsic_content(
         id: NodeId,
         styles: &HashMap<NodeId, crate::LayoutStyle>,
         font_size: f32,
+        engine: &mut crate::inline::TextEngine,
         content: &mut NativeButtonIntrinsicContent,
     ) {
         let Some(node) = tree.borrow_node(id) else {
@@ -149,6 +159,7 @@ fn native_button_intrinsic_content(
             if let Some(style) = style {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
                     content.atomic_width += outer_width(style, width);
+                    content.text.push(ATOMIC_MARKER);
                 }
             }
             return;
@@ -163,19 +174,68 @@ fn native_button_intrinsic_content(
             if !style.ignores_used_box_sizes() {
                 if let Some(width) = definite_inline_size(style.width, font_size) {
                     content.atomic_width += outer_width(style, width);
+                    content.text.push(ATOMIC_MARKER);
                     return;
                 }
             }
         }
 
+        // An icon-font element draws its glyph from generated content.
+        let mut generated = |pseudo: Option<&crate::LayoutStyle>| {
+            let pseudo = pseudo?;
+            if pseudo.display == crate::Display::None
+                || matches!(pseudo.position, Some(taffy::Position::Absolute))
+            {
+                return None;
+            }
+            let text = pseudo.before_content.as_deref().filter(|text| !text.is_empty())?;
+            let item = engine.push_generated_text(text, pseudo)?;
+            Some(outer_width(pseudo, engine.measure_word(item).0))
+        };
+        let before = generated(style.and_then(|style| style.before_pseudo.as_deref()));
+        let after = generated(style.and_then(|style| style.after_pseudo.as_deref()));
+        if let Some(style) = style.filter(|style| style.display == crate::Display::Inline) {
+            content.atomic_width += outer_width(style, 0.0);
+        }
+        if let Some(width) = before {
+            content.atomic_width += width;
+            content.text.push(ATOMIC_MARKER);
+        }
         for child in rendered_children(tree, id) {
-            walk(tree, child, styles, font_size, content);
+            walk(tree, child, styles, font_size, engine, content);
+        }
+        if let Some(width) = after {
+            content.atomic_width += width;
+            content.text.push(ATOMIC_MARKER);
         }
     }
 
     let mut content = NativeButtonIntrinsicContent::default();
     for child in rendered_children(tree, root) {
-        walk(tree, child, styles, font_size, &mut content);
+        walk(tree, child, styles, font_size, engine, &mut content);
+    }
+    // Whitespace beside a flex or grid item does not render.
+    if styles.get(&root).is_some_and(|style| {
+        matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+    }) {
+        content.text.retain(|c| c != ATOMIC_MARKER);
+    }
+    let label = content.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.contains(ATOMIC_MARKER) {
+        if let Some(style) = styles.get(&root) {
+            let mut style = style.clone();
+            style.white_space = Some(crate::WhiteSpace::Pre);
+            let width = label
+                .split(ATOMIC_MARKER)
+                .filter(|text| !text.is_empty())
+                .filter_map(|text| {
+                    let item = engine.push_generated_text(text, &style)?;
+                    Some(engine.measure_word(item).0)
+                })
+                .sum::<f32>();
+            // Absorb rounding between the summed words and the whole label.
+            content.label_width = Some(if width > 0.0 { width + 0.05 } else { 0.0 });
+        }
     }
     content
 }
@@ -7226,7 +7286,7 @@ fn layout_dom_once(
                         let font_size = style.font_size.unwrap_or(13.333_333).max(1.0);
                         (
                             id,
-                            native_button_intrinsic_content(tree, id, &styles, font_size),
+                            native_button_intrinsic_content(tree, id, &styles, font_size, &mut engine),
                         )
                     })
             })
@@ -7277,14 +7337,18 @@ fn layout_dom_once(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let mut content_width = text_width(
-                    &label,
-                    font_size,
-                    bold,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
-                );
+                let mut content_width = intrinsic_content
+                    .and_then(|content| content.label_width)
+                    .unwrap_or_else(|| {
+                        text_width(
+                            &label,
+                            font_size,
+                            bold,
+                            style.font_family.as_deref(),
+                            style.letter_spacing.unwrap_or(0.0),
+                            style.word_spacing.unwrap_or(0.0),
+                        )
+                    });
                 content_width += intrinsic_content
                     .map(|content| content.atomic_width)
                     .unwrap_or(0.0);
@@ -7316,7 +7380,7 @@ fn layout_dom_once(
                 let after = pseudo_width(style.after_pseudo.as_deref());
                 let extra_parts = usize::from(before > 0.0) + usize::from(after > 0.0);
                 content_width += before + after;
-                if extra_parts > 0 && !label.is_empty() {
+                if extra_parts > 0 && label.chars().any(|c| c != ATOMIC_MARKER) {
                     content_width += style.column_gap.unwrap_or(0.0) * extra_parts as f32;
                 }
                 let horizontal_edges = style.padding.left
@@ -11581,10 +11645,28 @@ fn build_text_words(
         return Vec::new();
     };
 
+    // This path cannot represent preserved tabs or line breaks, but a run of
+    // preserved spaces is just advance.
+    let preserves_spaces = rendered_parent(tree, id)
+        .and_then(|parent| styles.get(&parent))
+        .is_some_and(|style| {
+            matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Pre
+                    | crate::WhiteSpace::PreWrap
+                    | crate::WhiteSpace::BreakSpaces
+            )
+        })
+        && !contents.trim_ascii().is_empty()
+        && !contents
+            .bytes()
+            .any(|byte| byte != b' ' && byte.is_ascii_whitespace());
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_ascii_whitespace() {
+        if preserves_spaces {
+            display_text.push(c);
+        } else if c.is_ascii_whitespace() {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -11592,6 +11674,32 @@ fn build_text_words(
         } else {
             display_text.push(c);
             in_space = false;
+        }
+    }
+
+    // A collapsible space at the start or end of its block container's
+    // content has no advance.
+    let container = rendered_parent(tree, id)
+        .and_then(|parent| styles.get(&parent))
+        .filter(|style| {
+            matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap
+            ) && (style.is_inline_block || style.display != crate::Display::Inline)
+        });
+    if let Some(container) = container {
+        let (first, last) = tree
+            .with_node(id, |node| (node.prev_sibling.is_none(), node.next_sibling.is_none()))
+            .unwrap_or((false, false));
+        let first =
+            first && container.before_pseudo.is_none() && container.before_content.is_none();
+        let last = last && container.after_pseudo.is_none() && container.after_content.is_none();
+        if display_text == " " {
+            if first != last {
+                return Vec::new();
+            }
+        } else if last && display_text.ends_with(' ') {
+            display_text.pop();
         }
     }
 
@@ -11614,9 +11722,22 @@ fn build_text_words(
         }
     }
     if let Some(style) = rendered_parent(tree, id).and_then(|parent| styles.get(&parent)) {
+        let keep_leading_space = !preserves_spaces
+            && display_text.starts_with(' ')
+            && display_text.len() > 1
+            && matches!(
+                style.white_space.unwrap_or_default(),
+                crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap
+            )
+            && follows_inline_content(tree, id, styles);
         let shaped = build_shaped_word_leaves(
             id,
             &display_text,
+            if preserves_spaces {
+                usize::MAX
+            } else {
+                usize::from(keep_leading_space)
+            },
             style,
             taffy_tree,
             words,
@@ -11643,6 +11764,66 @@ fn build_text_words(
     )
 }
 
+/// Whether a text node's leading collapsed space separates it from content
+/// earlier on the same line. At a line start, or after another collapsible
+/// space, it has no advance.
+fn follows_inline_content(
+    tree: &DomTree,
+    text: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let mut current = text;
+    loop {
+        let mut previous = tree.with_node(current, |node| node.prev_sibling).flatten();
+        while let Some(id) = previous {
+            let is_text = tree
+                .with_node(id, |node| {
+                    matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
+                })
+                .unwrap_or(false);
+            if is_text {
+                let text = tree.text_content(id);
+                if !text.is_empty() {
+                    return !text.ends_with(|c: char| c.is_ascii_whitespace());
+                }
+            } else if let Some(style) = styles.get(&id) {
+                let out_of_flow = style.display == crate::Display::None
+                    || style.float.is_some()
+                    || matches!(style.position, Some(taffy::Position::Absolute));
+                if !out_of_flow {
+                    let is_break = tree
+                        .with_node(id, |node| {
+                            node.as_element().is_some_and(|e| e.local.as_ref() == "br")
+                        })
+                        .unwrap_or(false);
+                    if is_break || style.display != crate::Display::Inline {
+                        return false;
+                    }
+                    // An atomic inline keeps its own trailing space inside.
+                    return style.is_inline_block
+                        || style.is_replaced_box
+                        || !tree
+                            .text_content(id)
+                            .ends_with(|c: char| c.is_ascii_whitespace());
+                }
+            }
+            previous = tree.with_node(id, |node| node.prev_sibling).flatten();
+        }
+        // First in its parent: an ordinary inline wrapper continues the line
+        // of its own preceding content.
+        let Some(parent) = rendered_parent(tree, current) else {
+            return false;
+        };
+        let Some(style) = styles.get(&parent) else {
+            return false;
+        };
+        if style.display != crate::Display::Inline || style.is_inline_block {
+            return false;
+        }
+        current = parent;
+    }
+}
+
 /// Webfont-aware counterpart to [`build_word_leaves`].
 ///
 /// The general flex-wrap fallback still needs one independently placeable
@@ -11650,9 +11831,13 @@ fn build_text_words(
 /// retained `TextEngine`, then reuse that same item at paint time. This keeps
 /// loaded faces, variable axes, optical sizing, transforms, and glyph
 /// rasterization identical to the full inline-formatting-context path.
+///
+/// Whitespace-only tokens are dropped unless they are among the first
+/// `kept_space_tokens`.
 fn build_shaped_word_leaves(
     source_id: NodeId,
     text: &str,
+    kept_space_tokens: usize,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
     words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
@@ -11660,8 +11845,9 @@ fn build_shaped_word_leaves(
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
-    for token in tokenize_with_spaces(text) {
-        if token.trim_ascii().is_empty() {
+    for (index, token) in tokenize_with_spaces(text).into_iter().enumerate() {
+        let is_space = token.trim_ascii().is_empty();
+        if is_space && index >= kept_space_tokens {
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -11675,6 +11861,8 @@ fn build_shaped_word_leaves(
             return Vec::new();
         };
         let (width, height) = engine.measure_word(item);
+        // Like a whitespace-only text node, the space adds no line height.
+        let height = if is_space { 0.0 } else { height };
         let taffy_style = taffy::Style {
             size: taffy::Size {
                 width: taffy::Dimension::length(width.max(0.0)),
@@ -11788,7 +11976,7 @@ fn build_pseudo_content(
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
-    let shaped = build_shaped_word_leaves(id, content, style, taffy_tree, words, engine, ifc_items);
+    let shaped = build_shaped_word_leaves(id, content, 0, style, taffy_tree, words, engine, ifc_items);
     if !shaped.is_empty() {
         return shaped;
     }
@@ -25090,6 +25278,79 @@ mod tests {
             "A<br><br>B must form three 20px lines: {:?}",
             laid.rects[&consecutive]
         );
+    }
+
+    #[test]
+    fn leading_text_space_separates_atomic_inline_content() {
+        let tree = parse_html(
+            "<style>body{margin:0;font-size:16px} i{display:inline-block;width:20px;height:10px}\
+             p{margin:0;width:400px}</style>\
+             <p><i></i><span>A</span><i id=none></i></p>\
+             <p><i></i> <span>A</span><i id=between></i></p>\
+             <p><i></i><span> A</span><i id=inside></i></p>\
+             <p><i></i><span style='white-space:pre'>  A</span><i id=pre></i></p>\
+             <p><span> A</span><i id=start></i></p>\
+             <p>x <span> A</span><i id=collapsed></i></p>\
+             <p>x <span>A</span><i id=single></i></p>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        // Measure through the atomic box which follows the text.
+        let end = |id| laid.rects[&tree.get_element_by_id(id).unwrap()].x;
+
+        let space = end("between") - end("none");
+        assert!(space > 2.0, "space {space}");
+        assert!((end("inside") - end("between")).abs() < 0.6);
+        assert!((end("pre") - end("none") - 2.0 * space).abs() < 1.1);
+        assert!((end("start") - (end("none") - 20.0)).abs() < 0.6);
+        assert!((end("collapsed") - end("single")).abs() < 0.6);
+    }
+
+    #[test]
+    fn auto_width_button_fits_generated_icon_and_label() {
+        let tree = parse_html(
+            "<style>body{margin:0} button{font-size:16px;line-height:20px;padding:0;border:0}\
+             i{display:inline-block;font-style:normal} i::before{content:'XX'} .gap{margin-right:8px}</style>\
+             <button id=plain>Search</button><br>\
+             <button id=icon><i></i> Search</button><br>\
+             <button id=gap><i class=gap></i>Search</button><br>\
+             <button id=pretty style='font-weight:700'>\n  <i></i>\n  Search\n </button><br>\
+             <button id=svg><svg width=16 height=16></svg> Search</button>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let plain = rect("plain");
+        for id in ["icon", "gap", "pretty", "svg"] {
+            assert!(rect(id).height < plain.height * 1.5, "{id} wrapped: {:?}", rect(id));
+            let extra = rect(id).width - plain.width;
+            assert!((16.0..36.0).contains(&extra), "{id} extra width {extra}");
+        }
+    }
+
+    #[test]
+    fn clamped_out_of_flow_boxes_center_with_auto_margins() {
+        let tree = parse_html(
+            "<style>body{margin:0;height:300px} #host{position:relative;width:600px;height:100px}\
+             #host div{position:absolute;left:0;right:0;margin:auto;height:10px}</style>\
+             <nav id=nav style='position:fixed;left:0;right:0;width:100%;max-width:500px;margin:0 auto'>x</nav>\
+             <div id=host>\
+             <div id=max style='max-width:200px'></div>\
+             <div id=wide style='width:400px'></div>\
+             <div id=oneauto style='max-width:200px;margin-right:0'></div>\
+             <div id=oneinset style='width:200px;left:auto'></div>\
+             <div id=overflow style='width:700px'></div>\
+             <div id=vertical style='top:0;bottom:0;width:50px;height:100%;max-height:20px'></div>\
+             </div>",
+        );
+        let laid = layout_dom(&tree, (800.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!((rect("nav").x, rect("nav").width), (150.0, 500.0));
+        assert_eq!((rect("max").x, rect("max").width), (200.0, 200.0));
+        assert_eq!(rect("wide").x, 100.0);
+        assert_eq!(rect("oneauto").x, 400.0);
+        assert_eq!(rect("oneinset").x, 400.0);
+        assert_eq!(rect("overflow").x, 0.0);
+        assert_eq!(rect("vertical").y - rect("host").y, 40.0);
     }
 
     #[test]

@@ -1329,6 +1329,12 @@ pub struct LayoutStyle {
     pub background_repeat: Option<(bool, bool)>,
     /// Horizontal and vertical fit policies for repeating tiles.
     pub background_tile_fit: [BackgroundTileFit; 2],
+    /// Position of the retained `url()` layer among the authored layers.
+    pub(crate) background_image_layer: usize,
+    /// Per-layer `background-blend-mode`, repeated to cover every layer.
+    /// Empty when all layers composite normally.
+    #[cfg(feature = "paint")]
+    pub(crate) background_blend_modes: Vec<tiny_skia::BlendMode>,
     /// Geometry longhands retained independently: gradients and images are
     /// authored in `background-origin`, while `background-clip` only limits
     /// which portion becomes visible.

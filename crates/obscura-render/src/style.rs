@@ -1395,14 +1395,42 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 }
                 style.background_image = parse_url(value);
                 style.background_size = None;
-                style.background_size_expression = background_size_expression(value);
-                style.background_size_fit = parse_background_size_fit(value);
+                let size = background_shorthand_size(value);
+                style.background_size_expression = size.map(str::to_string);
+                style.background_size_fit = size.and_then(parse_background_size_fit);
                 style.background_position = crate::BackgroundPosition::default();
                 #[cfg(feature = "paint")]
                 if let Some(syntax) = style.color_syntax.as_mut() {
                     syntax.positions = None;
                 }
-                (style.background_repeat, style.background_tile_fit) = background_repetition(value);
+                // The retained image is the first `url()` layer; another
+                // layer's repetition must not apply to it.
+                let authored_layers = split_top_level(value, ',');
+                let image_layer = authored_layers
+                    .iter()
+                    .position(|layer| parse_url(layer).is_some());
+                style.background_image_layer = image_layer.unwrap_or(0);
+                (style.background_repeat, style.background_tile_fit) =
+                    background_repetition(image_layer.map_or(value, |index| authored_layers[index]));
+                if let Some(position) = authored_layers
+                    .get(image_layer.unwrap_or(0))
+                    .and_then(|layer| position::from_shorthand(layer))
+                {
+                    position::apply(style, &position);
+                    // One position is retained for all layers. An image's
+                    // length offset must not also move a full-size gradient.
+                    if image_layer.is_some()
+                        && !style.background_gradient_layers.is_empty()
+                        && (style.background_position.x.resolve(0.0) != 0.0
+                            || style.background_position.y.resolve(0.0) != 0.0)
+                    {
+                        style.background_position = crate::BackgroundPosition::default();
+                        #[cfg(feature = "paint")]
+                        if let Some(syntax) = style.color_syntax.as_mut() {
+                            syntax.positions = None;
+                        }
+                    }
+                }
                 style.background_origin = crate::BackgroundOrigin::default();
                 style.background_clip = crate::BackgroundClip::default();
                 if let Some((origin, clip)) = parse_background_box_shorthand(value) {
@@ -1415,6 +1443,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "background-image" => {
             if set_background_gradients(style, value) {
                 style.background_image = parse_url(value);
+                style.background_image_layer = split_top_level(value, ',')
+                    .iter()
+                    .position(|layer| parse_url(layer).is_some())
+                    .unwrap_or(0);
+            }
+        }
+        #[cfg(feature = "paint")]
+        "background-blend-mode" => {
+            if let Some(modes) = parse_background_blend_modes(value) {
+                style.background_blend_modes = modes;
             }
         }
         "background-size" => {
@@ -1425,7 +1463,9 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "background-position" => position::apply(style, value),
         "background-repeat" => {
-            (style.background_repeat, style.background_tile_fit) = background_repetition(value);
+            let first_layer = value.split(',').next().unwrap_or(value);
+            (style.background_repeat, style.background_tile_fit) =
+                background_repetition(first_layer);
         }
         "background-origin" => {
             style.background_origin = parse_background_origin(value).unwrap_or_default();
@@ -9120,6 +9160,45 @@ fn parse_background_size_fit(value: &str) -> Option<crate::ObjectFit> {
     }
 }
 
+/// An unknown keyword invalidates the whole declaration.
+#[cfg(feature = "paint")]
+fn parse_background_blend_modes(value: &str) -> Option<Vec<tiny_skia::BlendMode>> {
+    use tiny_skia::BlendMode;
+    let lower = value.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "initial" | "unset" | "revert" | "revert-layer") {
+        return Some(Vec::new());
+    }
+    let modes = lower
+        .split(',')
+        .map(|mode| {
+            Some(match mode.trim() {
+                "normal" => BlendMode::SourceOver,
+                "multiply" => BlendMode::Multiply,
+                "screen" => BlendMode::Screen,
+                "overlay" => BlendMode::Overlay,
+                "darken" => BlendMode::Darken,
+                "lighten" => BlendMode::Lighten,
+                "color-dodge" => BlendMode::ColorDodge,
+                "color-burn" => BlendMode::ColorBurn,
+                "hard-light" => BlendMode::HardLight,
+                "soft-light" => BlendMode::SoftLight,
+                "difference" => BlendMode::Difference,
+                "exclusion" => BlendMode::Exclusion,
+                "hue" => BlendMode::Hue,
+                "saturation" => BlendMode::Saturation,
+                "color" => BlendMode::Color,
+                "luminosity" => BlendMode::Luminosity,
+                _ => return None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(if modes.iter().all(|mode| *mode == BlendMode::SourceOver) {
+        Vec::new()
+    } else {
+        modes
+    })
+}
+
 fn parse_image_repeat(value: &str) -> Option<(bool, bool)> {
     background_repetition(value).0
 }
@@ -9191,23 +9270,20 @@ fn parse_background_box_shorthand(
     }
 }
 
-fn background_size_expression(value: &str) -> Option<String> {
-    let (_, size) = value.rsplit_once('/')?;
-    let mut depth = 0i32;
-    let mut end = size.len();
-    for (index, ch) in size.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = (depth - 1).max(0),
-            _ if depth == 0 && ch == ',' => {
-                end = index;
-                break;
-            }
-            _ => {}
-        }
+/// The text following the top-level `/` of a `background` shorthand layer,
+/// preferring the layer which supplies the image. A slash inside `url()` is
+/// not a separator.
+fn background_shorthand_size(value: &str) -> Option<&str> {
+    let layers = split_top_level(value, ',');
+    fn size(layer: &str) -> Option<&str> {
+        let size = split_top_level(layer, '/').get(1)?.trim();
+        (!size.is_empty()).then_some(size)
     }
-    let size = size[..end].trim();
-    (!size.is_empty()).then(|| size.to_string())
+    layers
+        .iter()
+        .find(|layer| parse_url(layer).is_some())
+        .and_then(|layer| size(layer))
+        .or_else(|| layers.iter().rev().find_map(|layer| size(layer)))
 }
 
 /// Parse one layer. A malformed layer invalidates the entire declaration.
@@ -11298,7 +11374,11 @@ mod tests {
         assert_eq!(s.background_size, None);
         assert_eq!(s.background_size_expression, None);
         assert_eq!(s.background_size_fit, None);
-        assert_eq!(s.background_position, crate::BackgroundPosition::default());
+        // `0` is the horizontal position; the omitted vertical one centers.
+        assert_eq!(s.background_position.x, crate::BackgroundPositionAxis::pixels(0.0));
+        assert_eq!(s.background_position.y, crate::BackgroundPositionAxis::percentage(0.5));
+        let reset = compute_style("div", Some("background-position:center;background:red"));
+        assert_eq!(reset.background_position, crate::BackgroundPosition::default());
         assert_eq!(s.background_origin, crate::BackgroundOrigin::PaddingBox);
         assert_eq!(s.background_clip, crate::BackgroundClip::BorderBox);
         assert!(!s.background_clip_text);
